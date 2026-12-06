@@ -289,6 +289,111 @@ sensitive data from the response body:
          # your http code here
 
 
+Isolate replay by Authorization identity
+----------------------------------------
+
+When several test identities call the same URL with different
+``Authorization`` header values, removing that header with
+``filter_headers=['authorization']`` alone makes all of them share one set of
+recorded interactions: the response recorded for the first identity can be
+replayed for every other identity.
+
+The ``authorization_scopes`` option partitions a cassette into public
+identity names. It accepts a dictionary mapping the *exact, original*
+``Authorization`` header value to a public identity name:
+
+.. code:: python
+
+    scopes = {
+        "Bearer alice-secret-token": "alice",
+        "Bearer bob-secret-token": "bob",
+    }
+
+    with vcr.use_cassette("auth_scoped.yaml", authorization_scopes=scopes):
+        # Requests carrying either Authorization value are recorded and
+        # replayed in separate, per-identity sequences.
+        ...
+
+The following rules apply:
+
+- Both keys and values must be non-empty strings. An empty dictionary is
+  allowed and enables isolation with only the anonymous identity.
+- Several header values may map to the same identity name, for example the
+  same token before and after rotation.
+- The dictionary content is snapshotted when the cassette context is
+  entered; later mutations of the mapping do not affect the open cassette.
+- The header name is matched case-insensitively (``Authorization``,
+  ``authorization`` and ``AUTHORIZATION`` are equivalent), while the header
+  value is looked up verbatim: no scheme parsing, trimming or case folding.
+- A request that carries an ``Authorization`` header whose exact value is not
+  present in the mapping raises ``ValueError``. No real request is sent and
+  no cassette entry is consumed.
+- A request without an ``Authorization`` header belongs to the anonymous
+  identity, which is always isolated from every named identity.
+
+The ``Authorization`` header is removed from the requests listed in
+``cassette.requests`` and from the requests received by request filters and
+custom matchers. The request actually sent to the server keeps its original
+header. YAML and JSON cassettes store only the public identity name of each
+interaction (the ``authorization_scope`` field) together with a format
+marker; the secret header values and the mapping table are never written to
+the cassette file or included in miss diagnostics.
+
+After reopening a cassette, every response stays attached to the identity it
+was recorded under. Credentials may be rotated between runs as long as the new
+header values map to the same public names:
+
+.. code:: python
+
+    # Recording run
+    with vcr.use_cassette("auth_scoped.yaml", authorization_scopes={
+        "Bearer alice-old-token": "alice",
+    }):
+        ...
+
+    # Replay run with a rotated credential
+    with vcr.use_cassette("auth_scoped.yaml", authorization_scopes={
+        "Bearer alice-new-token": "alice",
+    }) as cassette:
+        ...
+
+Within each identity, entries play in their original recording order and one
+successful playback consumes only the selected entry; a failed lookup
+consumes nothing. Reopening the cassette starts every identity from its first
+entry again. ``cassette.rewind()`` and the ``allow_playback_repeats=True``
+option also work independently inside every identity, and
+``record_mode='new_episodes'`` records new entries for an identity that has no
+playable entry yet; the identity labels and ordering are preserved after
+saving and reopening.
+
+Omitting ``authorization_scopes`` or passing ``None`` keeps the legacy
+behaviour and only accepts ordinary (unscoped) cassettes. Opening an
+authorization-scoped cassette without the option, or opening a legacy
+cassette with the option, raises ``ValueError`` when the context is entered
+and leaves the cassette file unchanged.
+
+The option can also be configured as a default on a ``VCR`` instance and
+overridden for individual cassettes, including the JSON serializer:
+
+.. code:: python
+
+    my_vcr = vcr.VCR(authorization_scopes={"Bearer token": "identity"})
+
+    with my_vcr.use_cassette("test.yaml"):
+        ...
+
+    with my_vcr.use_cassette(
+        "test.json",
+        serializer="json",
+        authorization_scopes={"Bearer other-token": "other-identity"},
+    ):
+        ...
+
+The same keyword is accepted by :class:`vcr.cassette.Cassette` directly, and
+the identity of each stored request is available as
+``request.authorization_scope``.
+
+
 Decode compressed response
 ---------------------------
 

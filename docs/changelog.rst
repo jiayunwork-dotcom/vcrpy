@@ -7,6 +7,12 @@ For a full list of triaged issues, bugs and PRs and what release they are target
 
 All help in providing PRs to close out bug issues is appreciated. Even if that is providing a repo that fully replicates issues. We have very generous contributors that have added these to bug issues which meant another contributor picked up the bug and closed it out.
 
+-  Unreleased
+    - Add ``authorization_scopes`` to ``VCR.use_cassette`` and ``Cassette`` to isolate
+      replay by public identity when different Authorization values share the same URL.
+      The Authorization header is removed from recorded requests and from request
+      filters/matchers, while each interaction keeps its identity label in YAML/JSON
+      cassettes so rotated credentials mapping to the same name still replay correctly
 -  7.0.0
     - Drop support for python 3.8 (major version bump) - thanks @jairhenrique
     - Various linting and test fixes - thanks @jairhenrique

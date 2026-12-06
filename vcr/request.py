@@ -25,6 +25,12 @@ class Request:
         else:
             self.body = body
         self.headers = headers
+        # Public identity name this request belongs to when the cassette was
+        # recorded with ``authorization_scopes`` isolation. ``None`` means the
+        # anonymous identity (or isolation is disabled). This metadata is not
+        # part of ``_to_dict``/the serialized request; it is persisted as a
+        # sibling field of the cassette interaction.
+        self.authorization_scope = None
         log.debug("Invoking Request %s", self.uri)
 
     @property

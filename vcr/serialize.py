@@ -1,5 +1,6 @@
 import yaml
 
+from vcr.authorization import AUTHORIZATION_SCOPE_FIELD, AUTHORIZATION_SCOPES_FORMAT_FIELD
 from vcr.request import Request
 from vcr.serializers import compat
 
@@ -42,18 +43,37 @@ def deserialize(cassette_string, serializer):
     if _looks_like_an_old_cassette(data):
         _warn_about_old_cassette_format()
 
-    requests = [Request._from_dict(r["request"]) for r in data["interactions"]]
-    responses = [compat.convert_to_bytes(r["response"]) for r in data["interactions"]]
+    requests = []
+    responses = []
+    for interaction in data["interactions"]:
+        request = Request._from_dict(interaction["request"])
+        if AUTHORIZATION_SCOPE_FIELD in interaction:
+            # Isolation-enabled cassette: restore the identity label recorded
+            # for this interaction. The Authorization header itself is absent
+            # from the serialized request and the mapping is never persisted.
+            request.authorization_scope = interaction[AUTHORIZATION_SCOPE_FIELD]
+            request._vcr_authorization_scope_persisted = True
+        requests.append(request)
+        responses.append(compat.convert_to_bytes(interaction["response"]))
     return requests, responses
 
 
 def serialize(cassette_dict, serializer):
-    interactions = [
-        {
+    isolate_authorization_scopes = bool(cassette_dict.get("authorization_scope_isolation"))
+    interactions = []
+    for request, response in zip(cassette_dict["requests"], cassette_dict["responses"]):
+        interaction = {
             "request": compat.convert_to_unicode(request._to_dict()),
             "response": compat.convert_to_unicode(response),
         }
-        for request, response in zip(cassette_dict["requests"], cassette_dict["responses"])
-    ]
+        if isolate_authorization_scopes:
+            # Only the public identity name is written; never the header value
+            # or the authorization_scopes mapping table.
+            interaction[AUTHORIZATION_SCOPE_FIELD] = getattr(request, "authorization_scope", None)
+        interactions.append(interaction)
     data = {"version": CASSETTE_FORMAT_VERSION, "interactions": interactions}
+    if isolate_authorization_scopes:
+        # Format marker so reopening with the wrong isolation setting is
+        # rejected up front. This deliberately contains no mapping data.
+        data[AUTHORIZATION_SCOPES_FORMAT_FIELD] = {"enabled": True}
     return serializer.serialize(data)

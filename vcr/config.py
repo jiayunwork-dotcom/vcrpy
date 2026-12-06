@@ -48,6 +48,7 @@ class VCR:
         func_path_generator=None,
         decode_compressed_response=False,
         record_on_exception=True,
+        authorization_scopes=None,
     ):
         self.serializer = serializer
         self.match_on = match_on
@@ -80,6 +81,11 @@ class VCR:
         self.func_path_generator = func_path_generator
         self.decode_compressed_response = decode_compressed_response
         self.record_on_exception = record_on_exception
+        # Default authorization-scope mapping for cassettes opened through
+        # this VCR instance. A per-use ``authorization_scopes`` overrides it;
+        # the mapping is validated and snapshotted when each cassette context
+        # is entered.
+        self.authorization_scopes = authorization_scopes
         self._custom_patches = tuple(custom_patches)
 
     def _get_serializer(self, serializer_name):
@@ -124,6 +130,7 @@ class VCR:
         cassette_library_dir = kwargs.get("cassette_library_dir", self.cassette_library_dir)
         additional_matchers = kwargs.get("additional_matchers", ())
         record_on_exception = kwargs.get("record_on_exception", self.record_on_exception)
+        authorization_scopes = kwargs.get("authorization_scopes", self.authorization_scopes)
 
         if cassette_library_dir:
 
@@ -151,6 +158,7 @@ class VCR:
             "func_path_generator": func_path_generator,
             "allow_playback_repeats": kwargs.get("allow_playback_repeats", False),
             "record_on_exception": record_on_exception,
+            "authorization_scopes": authorization_scopes,
         }
         path = kwargs.get("path")
         if path:

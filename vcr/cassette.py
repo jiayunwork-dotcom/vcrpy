@@ -8,6 +8,12 @@ from asyncio import iscoroutinefunction
 import wrapt
 
 from ._handle_coroutine import handle_coroutine
+from .authorization import (
+    SCOPE_PERSISTED_ATTR,
+    remove_authorization_header,
+    resolve_identity,
+    validate_authorization_scopes,
+)
 from .errors import UnhandledHTTPRequestError
 from .matchers import get_matchers_results, method, requests_match, uri
 from .patch import CassettePatcherBuilder
@@ -177,18 +183,49 @@ class Cassette:
         custom_patches=(),
         inject=False,
         allow_playback_repeats=False,
+        authorization_scopes=None,
     ):
         self._persister = persister or FilesystemPersister
         self._path = path
         self._serializer = serializer or yamlserializer
         self._match_on = match_on
-        self._before_record_request = before_record_request or (lambda x: x)
-        log.info(self._before_record_request)
         self._before_record_response = before_record_response or (lambda x: x)
+        log.info(self._before_record_response)
         self.inject = inject
         self.record_mode = record_mode
         self.custom_patches = custom_patches
         self.allow_playback_repeats = allow_playback_repeats
+
+        # Authorization-scope isolation. When ``authorization_scopes`` is
+        # None (option omitted or explicitly passed as None) the cassette
+        # behaves exactly as before and may only use the legacy format.
+        # Otherwise the mapping is validated and snapshotted here, i.e. at
+        # context entry (Cassette.load is called from the context manager
+        # __enter__), so later mutations of the caller's dict do not affect
+        # this cassette. The snapshot contains secret header values and is
+        # never serialized or included in error messages.
+        self.authorization_scopes = validate_authorization_scopes(authorization_scopes)
+        self.authorization_isolation = self.authorization_scopes is not None
+
+        user_before_record_request = before_record_request or (lambda x: x)
+        if self.authorization_isolation:
+            # Strip the Authorization header from a deep copy BEFORE any
+            # configured request filter (including the repo's own header
+            # filters and custom before_record_request callbacks) and before
+            # matchers ever see the request. The original request object held
+            # by the transport is untouched, so the request sent to the real
+            # server still carries the original header.
+            def isolated_before_record_request(request):
+                if request is None:
+                    return None
+                request = copy.deepcopy(request)
+                remove_authorization_header(request)
+                return user_before_record_request(request)
+
+            self._before_record_request = isolated_before_record_request
+        else:
+            self._before_record_request = user_before_record_request
+        log.info(self._before_record_request)
 
         # self.data is the list of (req, resp) tuples
         self.data = []
@@ -220,6 +257,18 @@ class Cassette:
     def append(self, request, response):
         """Add a request, response pair to this cassette"""
         log.info("Appending request %s and response %s", request, response)
+        if self.authorization_isolation and not getattr(request, SCOPE_PERSISTED_ATTR, False):
+            # Resolve the identity from the original, still-header-bearing
+            # request before the filtering/stripping chain runs. An
+            # unmapped Authorization value raises ValueError here, before
+            # anything is recorded or played.
+            scope = resolve_identity(self.authorization_scopes, request)
+        elif self.authorization_isolation:
+            # Request loaded from an isolated cassette: keep the identity
+            # label restored from the file (None == anonymous).
+            scope = getattr(request, "authorization_scope", None)
+        else:
+            scope = None
         request = self._before_record_request(request)
         if not request:
             return
@@ -229,25 +278,61 @@ class Cassette:
         response = self._before_record_response(response)
         if response is None:
             return
+        if self.authorization_isolation:
+            request.authorization_scope = scope
         self.data.append((request, response))
         self.dirty = True
 
     def filter_request(self, request):
         return self._before_record_request(request)
 
+    def _scope_for(self, request):
+        """Return the identity name for a live request (None = anonymous).
+
+        Raises ValueError for a header-bearing request whose exact
+        Authorization value is not part of the mapping.
+        """
+        if not self.authorization_isolation:
+            return None
+        return resolve_identity(self.authorization_scopes, request)
+
+    def _matching_entries(self, filtered_request, scope):
+        """Yield (index, response) for stored entries matching within scope."""
+        for index, (stored_request, response) in enumerate(self.data):
+            if self.authorization_isolation and getattr(stored_request, "authorization_scope", None) != scope:
+                continue
+            if requests_match(filtered_request, stored_request, self._match_on):
+                yield index, response
+
     def _responses(self, request):
         """
         internal API, returns an iterator with all responses matching
         the request.
+
+        In isolation mode matching is restricted to the identity resolved
+        from the request's original Authorization header; the request seen
+        by the matchers is the filtered copy with that header removed.
         """
+        scope = self._scope_for(request)
         request = self._before_record_request(request)
-        for index, (stored_request, response) in enumerate(self.data):
-            if requests_match(request, stored_request, self._match_on):
-                yield index, response
+        if not request:
+            return
+        yield from self._matching_entries(request, scope)
 
     def can_play_response_for(self, request):
+        # Resolving the identity also validates the Authorization value: an
+        # unmapped headed request raises ValueError before any playback or
+        # real network activity, regardless of record mode.
+        scope = self._scope_for(request)
         request = self._before_record_request(request)
-        return request and request in self and self.record_mode != RecordMode.ALL and self.rewound
+        if not request:
+            return False
+        if self.record_mode == RecordMode.ALL or not self.rewound:
+            return False
+        for index, _ in self._matching_entries(request, scope):
+            if self.play_counts[index] == 0 or self.allow_playback_repeats:
+                return True
+        return False
 
     def play_response(self, request):
         """
@@ -291,10 +376,17 @@ class Cassette:
 
         This is useful when a request failed to be found,
         we can get the similar request(s) in order to know what have changed in the request parts.
+
+        In isolation mode only interactions of the request's own identity are
+        considered and the request fed to the matchers has its Authorization
+        header removed, so diagnostic messages cannot leak header values.
         """
         best_matches = []
+        scope = self._scope_for(request)
         request = self._before_record_request(request)
         for _, (stored_request, _) in enumerate(self.data):
+            if self.authorization_isolation and getattr(stored_request, "authorization_scope", None) != scope:
+                continue
             successes, fails = get_matchers_results(request, stored_request, self._match_on)
             best_matches.append((len(successes), stored_request, successes, fails))
         best_matches.sort(key=lambda t: t[0], reverse=True)
@@ -318,7 +410,13 @@ class Cassette:
         return final_best_matches
 
     def _as_dict(self):
-        return {"requests": self.requests, "responses": self.responses}
+        cassette_dict = {"requests": self.requests, "responses": self.responses}
+        if self.authorization_isolation:
+            # Signal the serializer to write the per-interaction identity
+            # labels and the format marker. The secret mapping itself is
+            # intentionally not part of the cassette dict.
+            cassette_dict["authorization_scope_isolation"] = True
+        return cassette_dict
 
     def _save(self, force=False):
         if force or self.dirty:
@@ -327,13 +425,30 @@ class Cassette:
 
     def _load(self):
         try:
-            requests, responses = self._persister.load_cassette(self._path, serializer=self._serializer)
-            for request, response in zip(requests, responses):
-                self.append(request, response)
-            self.dirty = False
-            self.rewound = True
+            requests, responses = self._persister.load_cassette(
+                self._path,
+                serializer=self._serializer,
+            )
         except (CassetteDecodeError, CassetteNotFoundError):
-            pass
+            return
+
+        on_disk_isolation = any(getattr(request, SCOPE_PERSISTED_ATTR, False) for request in requests)
+        if on_disk_isolation != self.authorization_isolation:
+            # Raised while Cassette.load runs inside the context manager
+            # __enter__, before any patching or saving, so the existing
+            # cassette file is left untouched.
+            disk_format = "authorization-scoped" if on_disk_isolation else "legacy"
+            current_setting = "enabled" if self.authorization_isolation else "disabled"
+            raise ValueError(
+                f"Cassette {self._path!r} is a {disk_format} cassette but "
+                f"authorization_scopes isolation is {current_setting}; the cassette "
+                f"format and the authorization_scopes option do not match",
+            )
+
+        for request, response in zip(requests, responses):
+            self.append(request, response)
+        self.dirty = False
+        self.rewound = True
 
     def __str__(self):
         return f"<Cassette containing {len(self)} recorded response(s)>"
