@@ -1,15 +1,90 @@
 """Stubs for patching HTTP and HTTPS requests"""
 
+import copy
 import logging
 from http.client import HTTPConnection, HTTPResponse, HTTPSConnection
 from io import BytesIO
 
 from vcr.errors import CannotOverwriteExistingCassetteException
+from vcr.matchers import _dechunk as _dechunk_chunked_body
 from vcr.request import Request
 
 from . import compat
 
 log = logging.getLogger(__name__)
+
+
+def _header_name_upper(name):
+    """Normalize a header name (str or bytes) to upper-case text."""
+    if isinstance(name, bytes):
+        return name.decode("latin-1").upper()
+    return str(name).upper()
+
+
+def _header_has_chunked_transfer_encoding(headers):
+    """Return True when the serialized headers declare chunked TE.
+
+    Cassette headers map names to lists of values (the on-disk format), but
+    direct callers may pass plain string values too.
+    """
+    for key, values in headers.items():
+        if _header_name_upper(key) != "TRANSFER-ENCODING":
+            continue
+        if isinstance(values, (list, tuple)):
+            candidates = values
+        else:
+            candidates = (values,)
+        for value in candidates:
+            if value is not None and "chunked" in str(value).lower():
+                return True
+    return False
+
+
+def _to_bytes(body):
+    if body is None:
+        return b""
+    if isinstance(body, bytes):
+        return body
+    if isinstance(body, bytearray):
+        return bytes(body)
+    if isinstance(body, str):
+        return body.encode("utf-8")
+    # Fall back to the shared chunk decoder's iterable handling, then to a
+    # plain bytes conversion for unusual payloads.
+    try:
+        decoded = _dechunk_chunked_body(body)
+    except (ValueError, TypeError):
+        decoded = body
+    if isinstance(decoded, bytes):
+        return decoded
+    if isinstance(decoded, bytearray):
+        return bytes(decoded)
+    if isinstance(decoded, str):
+        return decoded.encode("utf-8")
+    try:
+        return bytes(decoded)
+    except (TypeError, ValueError):
+        return b""
+
+
+def _dechunk_recorded_body(body):
+    """Return the de-chunked payload for a chunked recorded response.
+
+    The body stored in a cassette is the original captured body and may
+    still carry chunk framing (for example when a cassette is authored
+    directly).  The same decoder used by the body matcher is reused so
+    playback and matching interpret framing identically.  If the payload
+    is not (or no longer looks like) a chunked stream it is returned as
+    bytes unchanged; malformed framing never breaks playback.
+    """
+    raw = _to_bytes(body)
+    try:
+        decoded = _dechunk_chunked_body(raw)
+    except ValueError:
+        return raw
+    if decoded is None:
+        return b""
+    return _to_bytes(decoded)
 
 
 class VCRFakeSocket:
@@ -62,24 +137,41 @@ class VCRHTTPResponse(HTTPResponse):
 
     def __init__(self, recorded_response):
         self.fp = None
+        # Work on a private deep copy: constructing the stub must never mutate
+        # the response dict passed in.  In playback that dict is a delivery
+        # copy from the cassette already, but direct callers may pass an
+        # object they still own (and the cassette's canonical data must stay
+        # untouched regardless).
+        recorded_response = copy.deepcopy(recorded_response)
         self.recorded_response = recorded_response
         self.reason = recorded_response["status"]["message"]
         self.status = self.code = recorded_response["status"]["code"]
         self.version = None
         self.version_string = None
-        self._content = BytesIO(self.recorded_response["body"]["string"])
+
+        headers = recorded_response["headers"]
+        chunked = _header_has_chunked_transfer_encoding(headers)
+        body = recorded_response.get("body", {}).get("string", b"")
+        # The stub always hands downstream code the de-chunked payload and
+        # never reports Transfer-Encoding: chunked (see header stripping
+        # below).  A tape recorded through http.client already stores the
+        # de-chunked body; the decoder then returns it unchanged.  A tape
+        # whose body still carries chunk framing is decoded here.
+        content = _dechunk_recorded_body(body) if chunked else _to_bytes(body)
+        # Keep the private recorded view coherent with what is served.
+        recorded_response["body"]["string"] = content
+        self._content = BytesIO(content)
         self._closed = False
         self._original_response = self  # for requests.session.Session cookie extraction
 
-        headers = self.recorded_response["headers"]
-        # Since we are loading a response that has already been serialized, our
-        # response is no longer chunked.  That means we don't want any
-        # libraries trying to process a chunked response.  By removing the
-        # transfer-encoding: chunked header, this should cause the downstream
-        # libraries to process this as a non-chunked response.
-        te_key = [h for h in headers.keys() if h.upper() == "TRANSFER-ENCODING"]
-        if te_key:
-            del headers[te_key[0]]
+        # Since the body handed out above is no longer chunk framed, remove
+        # the transfer-encoding header from the *private* header mapping so
+        # downstream libraries do not try to decode chunked data again.
+        # The original dict passed to this constructor - and the cassette's
+        # stored/on-disk interaction - keeps the original headers.
+        te_keys = [key for key in headers if _header_name_upper(key) == "TRANSFER-ENCODING"]
+        for key in te_keys:
+            del headers[key]
         self.headers = self.msg = parse_headers(headers)
 
         self.length = compat.get_header(self.msg, "content-length") or None

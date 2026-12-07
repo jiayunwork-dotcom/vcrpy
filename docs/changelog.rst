@@ -13,6 +13,20 @@ All help in providing PRs to close out bug issues is appreciated. Even if that i
       The Authorization header is removed from recorded requests and from request
       filters/matchers, while each interaction keeps its identity label in YAML/JSON
       cassettes so rotated credentials mapping to the same name still replay correctly
+    - Harden cassette playback against aliasing: ``Cassette.append`` now snapshots the
+      request/response returned by the ``before_record_*`` callbacks, and
+      ``requests``, ``responses``, ``responses_of``, ``play_response`` and
+      ``find_requests_with_most_matches`` return independent deep copies.  Matcher
+      chains run on private per-pair copies (later matchers still observe earlier
+      matchers' mutations) so matcher mutations or exceptions cannot reach the tape
+      or other calls.  Playback snapshots the interactions present at call start,
+      each entry goes through the matcher chain once, and the play-count
+      check-and-increment is atomic with ``rewind`` while matcher chains run without
+      holding the cassette lock.
+    - ``vcr.stubs.VCRHTTPResponse`` now works on a private copy of the recorded
+      response, decodes chunked bodies when ``Transfer-Encoding: chunked`` is present
+      and never reports that header on the stub, while the response dict passed in
+      and the cassette saved to/reopened from disk keep the original headers and body
 -  7.0.0
     - Drop support for python 3.8 (major version bump) - thanks @jairhenrique
     - Various linting and test fixes - thanks @jairhenrique

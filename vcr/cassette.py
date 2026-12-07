@@ -3,6 +3,7 @@ import contextlib
 import copy
 import inspect
 import logging
+import threading
 from asyncio import iscoroutinefunction
 
 import wrapt
@@ -227,11 +228,21 @@ class Cassette:
             self._before_record_request = user_before_record_request
         log.info(self._before_record_request)
 
-        # self.data is the list of (req, resp) tuples
+        # self.data is the list of (req, resp) tuples.  The objects stored
+        # here are the cassette's canonical copies: every public accessor
+        # hands out deep copies and matchers only ever see private copies,
+        # so callers (and user matchers/callbacks) can mutate freely without
+        # corrupting the tape.
         self.data = []
         self.play_counts = collections.Counter()
         self.dirty = False
         self.rewound = False
+        # Serializes the small state transitions (append, rewind and the
+        # play-count check-and-increment).  It is deliberately *not* held
+        # while matcher chains run, so a matcher that blocks (e.g. on a
+        # threading event) cannot prevent other play/append calls from
+        # completing.
+        self._state_lock = threading.RLock()
 
     @property
     def play_count(self):
@@ -244,11 +255,19 @@ class Cassette:
 
     @property
     def requests(self):
-        return [request for (request, response) in self.data]
+        # Return fresh copies so mutating the returned request objects (or
+        # their nested headers/body) can never reach the stored interactions
+        # or another caller's delivery.
+        with self._state_lock:
+            requests = [request for (request, _response) in self.data]
+        return [copy.deepcopy(request) for request in requests]
 
     @property
     def responses(self):
-        return [response for (request, response) in self.data]
+        # See ``requests``: each delivery is an independent deep copy.
+        with self._state_lock:
+            responses = [response for (_request, response) in self.data]
+        return [copy.deepcopy(response) for response in responses]
 
     @property
     def write_protected(self):
@@ -269,19 +288,33 @@ class Cassette:
             scope = getattr(request, "authorization_scope", None)
         else:
             scope = None
-        request = self._before_record_request(request)
-        if not request:
+
+        # The request recording callback runs first and may reject the
+        # interaction by returning a falsey value (or raise).  Either way
+        # nothing is added below.
+        recorded_request = self._before_record_request(request)
+        if not recorded_request:
             return
-        # Deepcopy is here because mutation of `response` will corrupt the
-        # real response.
-        response = copy.deepcopy(response)
-        response = self._before_record_response(response)
-        if response is None:
+
+        # Give the response callback a private copy so it cannot mutate the
+        # caller's response (the historical behavior).
+        recorded_response = self._before_record_response(copy.deepcopy(response))
+        if recorded_response is None:
             return
+
+        # Snapshot the callback *results* into the cassette's canonical
+        # storage.  This is what makes later mutation of the original
+        # arguments, or of objects the callbacks retained, incapable of
+        # changing the tape.  It also detaches the stored graph from any
+        # mutable objects the callback returned/shared.
+        stored_request = copy.deepcopy(recorded_request)
+        stored_response = copy.deepcopy(recorded_response)
         if self.authorization_isolation:
-            request.authorization_scope = scope
-        self.data.append((request, response))
-        self.dirty = True
+            stored_request.authorization_scope = scope
+
+        with self._state_lock:
+            self.data.append((stored_request, stored_response))
+            self.dirty = True
 
     def filter_request(self, request):
         return self._before_record_request(request)
@@ -296,75 +329,148 @@ class Cassette:
             return None
         return resolve_identity(self.authorization_scopes, request)
 
-    def _matching_entries(self, filtered_request, scope):
-        """Yield (index, response) for stored entries matching within scope."""
-        for index, (stored_request, response) in enumerate(self.data):
-            if self.authorization_isolation and getattr(stored_request, "authorization_scope", None) != scope:
-                continue
-            if requests_match(filtered_request, stored_request, self._match_on):
-                yield index, response
+    def _snapshot_entries(self):
+        """Return ``[(index, stored_request, stored_response), ...]`` for the
+        interactions present when the call starts.
 
-    def _responses(self, request):
+        The returned list is a snapshot: interactions appended while
+        matching is in progress are not matched by the call in flight, and
+        indices stay stable because ``data`` only ever grows.
         """
-        internal API, returns an iterator with all responses matching
-        the request.
+        with self._state_lock:
+            return [
+                (index, stored_request, stored_response)
+                for index, (stored_request, stored_response) in enumerate(self.data)
+            ]
 
-        In isolation mode matching is restricted to the identity resolved
-        from the request's original Authorization header; the request seen
-        by the matchers is the filtered copy with that header removed.
+    def _in_scope(self, scope, stored_request):
+        return (
+            not self.authorization_isolation
+            or getattr(
+                stored_request,
+                "authorization_scope",
+                None,
+            )
+            == scope
+        )
+
+    def _matches_pair(self, incoming_request, stored_request):
+        """Run the matcher chain for one (incoming, stored) pair.
+
+        Both sides are private deep copies.  The same two copies are passed
+        to every matcher in the chain, so a mutation made by an earlier
+        matcher is visible to the next matcher for *this pair*.  The copies
+        are discarded once the chain returns (or raises), so matcher
+        mutations can never reach the cassette, the caller's request,
+        another pair or another call.
         """
+        return requests_match(
+            copy.deepcopy(incoming_request),
+            copy.deepcopy(stored_request),
+            self._match_on,
+        )
+
+    def _prepare_request(self, request):
+        """Resolve the identity scope and run the request filter chain."""
         scope = self._scope_for(request)
-        request = self._before_record_request(request)
-        if not request:
-            return
-        yield from self._matching_entries(request, scope)
+        filtered_request = self._before_record_request(request)
+        return scope, filtered_request
+
+    def _is_playable(self, index):
+        with self._state_lock:
+            return self.play_counts[index] == 0 or self.allow_playback_repeats
+
+    def _claim_play(self, index):
+        """Atomically check-and-mark one entry as played.
+
+        Returns the canonical stored response when the entry is claimed, or
+        ``None`` when it has already been consumed with repeat playback
+        disabled.  The check and increment share the lock with ``rewind``,
+        so rewinding and playback state transitions cannot interleave.
+        """
+        with self._state_lock:
+            if self.play_counts[index] == 0 or self.allow_playback_repeats:
+                self.play_counts[index] += 1
+                return self.data[index][1]
+        return None
+
+    @staticmethod
+    def _unhandled_error(path, request):
+        return UnhandledHTTPRequestError(
+            f"The cassette ({path!r}) doesn't contain the request ({request!r}) asked for",
+        )
 
     def can_play_response_for(self, request):
         # Resolving the identity also validates the Authorization value: an
         # unmapped headed request raises ValueError before any playback or
         # real network activity, regardless of record mode.
-        scope = self._scope_for(request)
-        request = self._before_record_request(request)
-        if not request:
+        scope, filtered_request = self._prepare_request(request)
+        if not filtered_request:
             return False
         if self.record_mode == RecordMode.ALL or not self.rewound:
             return False
-        for index, _ in self._matching_entries(request, scope):
-            if self.play_counts[index] == 0 or self.allow_playback_repeats:
+        for index, stored_request, _stored_response in self._snapshot_entries():
+            if not self._in_scope(scope, stored_request):
+                continue
+            if self._matches_pair(filtered_request, stored_request) and self._is_playable(index):
                 return True
         return False
 
     def play_response(self, request):
         """
         Get the response corresponding to a request, but only if it
-        hasn't been played back before, and mark it as played
+        hasn't been played back before, and mark it as played.
+
+        Only interactions existing when the call starts are considered and
+        each entry is run through the matcher chain exactly once.  The first
+        matching entry that is still playable is returned as a fresh,
+        mutable deep copy.  A miss raises
+        ``vcr.errors.UnhandledHTTPRequestError`` and increments no play
+        count.
         """
-        for index, response in self._responses(request):
-            if self.play_counts[index] == 0 or self.allow_playback_repeats:
-                self.play_counts[index] += 1
-                return response
-        # The cassette doesn't contain the request asked for.
-        raise UnhandledHTTPRequestError(
-            f"The cassette ({self._path!r}) doesn't contain the request ({request!r}) asked for",
-        )
+        scope, filtered_request = self._prepare_request(request)
+        if not filtered_request:
+            raise self._unhandled_error(self._path, request)
+        for index, stored_request, _stored_response in self._snapshot_entries():
+            if not self._in_scope(scope, stored_request):
+                continue
+            if not self._matches_pair(filtered_request, stored_request):
+                continue
+            canonical_response = self._claim_play(index)
+            if canonical_response is not None:
+                return copy.deepcopy(canonical_response)
+        # The cassette doesn't contain a playable request asked for.
+        raise self._unhandled_error(self._path, request)
 
     def responses_of(self, request):
         """
         Find the responses corresponding to a request.
         This function isn't actually used by VCR internally, but is
         provided as an external API.
+
+        The returned list (and every response inside it) consists of fresh,
+        mutable deep copies; mutating them never touches the cassette or
+        objects returned by another call.
         """
-        responses = [response for index, response in self._responses(request)]
+        scope, filtered_request = self._prepare_request(request)
+        if not filtered_request:
+            raise self._unhandled_error(self._path, request)
+        responses = []
+        for _index, stored_request, stored_response in self._snapshot_entries():
+            if not self._in_scope(scope, stored_request):
+                continue
+            if self._matches_pair(filtered_request, stored_request):
+                responses.append(copy.deepcopy(stored_response))
 
         if responses:
             return responses
         # The cassette doesn't contain the request asked for.
-        raise UnhandledHTTPRequestError(
-            f"The cassette ({self._path!r}) doesn't contain the request ({request!r}) asked for",
-        )
+        raise self._unhandled_error(self._path, request)
 
     def rewind(self):
-        self.play_counts = collections.Counter()
+        """Reset all per-interaction play counts so entries can play again."""
+        with self._state_lock:
+            self.play_counts = collections.Counter()
 
     def find_requests_with_most_matches(self, request):
         """
@@ -383,12 +489,25 @@ class Cassette:
         """
         best_matches = []
         scope = self._scope_for(request)
-        request = self._before_record_request(request)
-        for _, (stored_request, _) in enumerate(self.data):
-            if self.authorization_isolation and getattr(stored_request, "authorization_scope", None) != scope:
+        filtered_request = self._before_record_request(request)
+        for _index, stored_request, _stored_response in self._snapshot_entries():
+            if not self._in_scope(scope, stored_request):
                 continue
-            successes, fails = get_matchers_results(request, stored_request, self._match_on)
-            best_matches.append((len(successes), stored_request, successes, fails))
+            # Run the chain on private copies shared by the matchers of
+            # this pair: earlier matcher mutations are visible to later
+            # matchers, but nothing leaks into the cassette or the caller.
+            matcher_request = copy.deepcopy(filtered_request)
+            matcher_stored = copy.deepcopy(stored_request)
+            successes, fails = get_matchers_results(
+                matcher_request,
+                matcher_stored,
+                self._match_on,
+            )
+            # The request exposed in the diagnostic tuple is itself an
+            # independent mutable copy.
+            best_matches.append(
+                (len(successes), copy.deepcopy(stored_request), successes, fails),
+            )
         best_matches.sort(key=lambda t: t[0], reverse=True)
         # Get the first best matches (multiple if equal matches)
         final_best_matches = []
@@ -410,7 +529,16 @@ class Cassette:
         return final_best_matches
 
     def _as_dict(self):
-        cassette_dict = {"requests": self.requests, "responses": self.responses}
+        # Serialize the canonical graphs directly.  The serializer adapters
+        # normalize text bodies (bytes -> unicode) while writing, which has
+        # historically mutated the stored response dicts during save; keep
+        # that behavior for compatibility.  The *public* ``requests`` and
+        # ``responses`` properties still hand out deep copies, so caller
+        # mutations never reach these canonical objects.
+        cassette_dict = {
+            "requests": [request for request, _response in self.data],
+            "responses": [response for _request, response in self.data],
+        }
         if self.authorization_isolation:
             # Signal the serializer to write the per-interaction identity
             # labels and the format marker. The secret mapping itself is
@@ -458,8 +586,13 @@ class Cassette:
         return len(self.data)
 
     def __contains__(self, request):
-        """Return whether or not a request has been stored"""
-        for index, _ in self._responses(request):
-            if self.play_counts[index] == 0 or self.allow_playback_repeats:
+        """Return whether or not a request has a playable stored response"""
+        scope, filtered_request = self._prepare_request(request)
+        if not filtered_request:
+            return False
+        for index, stored_request, _stored_response in self._snapshot_entries():
+            if not self._in_scope(scope, stored_request):
+                continue
+            if self._matches_pair(filtered_request, stored_request) and self._is_playable(index):
                 return True
         return False
