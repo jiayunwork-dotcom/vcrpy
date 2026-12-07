@@ -8,6 +8,7 @@ Contents
 
    installation
    usage
+   batch_cassettes
    configuration
    advanced
    api

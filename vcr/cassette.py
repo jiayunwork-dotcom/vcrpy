@@ -47,6 +47,7 @@ class CassetteContextDecorator:
         "path_transformer",
         "func_path_generator",
         "record_on_exception",
+        "batch",
     )
 
     @classmethod
@@ -82,27 +83,57 @@ class CassetteContextDecorator:
             lambda key, _: key in self._non_cassette_arguments,
             self._args_getter(),
         )
-        if other_kwargs.get("path_transformer"):
+        batch = other_kwargs.get("batch")
+        if batch is None and other_kwargs.get("path_transformer"):
             transformer = other_kwargs["path_transformer"]
             cassette_kwargs["path"] = transformer(cassette_kwargs["path"])
-        self.__cassette = self.cls.load(**cassette_kwargs)
-        self.__finish = self._patch_generator(self.__cassette)
-        return next(self.__finish)
+        if batch is not None:
+            # Validates the name grammar, rejects nested/duplicate opens and
+            # pins the replay revision (raising ValueError before patching).
+            batch.begin_tape(cassette_kwargs["path"])
+        try:
+            self.__cassette = self.cls.load(**cassette_kwargs)
+            if batch is not None:
+                batch.tape_loaded(self.__cassette)
+            self.__finish = self._patch_generator(self.__cassette)
+            return next(self.__finish)
+        except BaseException:
+            if batch is not None:
+                batch.enter_failed()
+            raise
 
     def __exit__(self, *exc_info):
         exception_was_raised = any(exc_info)
         record_on_exception = self._args_getter().get("record_on_exception", True)
-        if record_on_exception or not exception_was_raised:
-            self.__cassette._save()
-            self.__cassette = None
+        batch = self._args_getter().get("batch")
+        cassette = self.__cassette
+        save_error = None
+        if cassette is not None:
+            try:
+                if record_on_exception or not exception_was_raised:
+                    cassette._save()
+            except BaseException as exc:
+                # Ensure unpatching still runs below; re-raise after bookkeeping.
+                save_error = exc
+            finally:
+                self.__cassette = None
         # Fellow programmer, don't remove this `next`, if `self.__finish` is
         # not consumed the unpatcher functions accumulated in the `exit_stack`
         # object created in `_patch_generator` will not be called until
         # `exit_stack` is not garbage collected.
         # This works in CPython but not in Pypy, where the unpatchers will not
         # be called until much later.
-        next(self.__finish, None)
-        self.__finish = None
+        if self.__finish is not None:
+            try:
+                next(self.__finish, None)
+            finally:
+                self.__finish = None
+        if batch is not None and cassette is not None:
+            # The batch uses this to abort publication when a tape block
+            # (or its save) failed, even if the user catches the exception.
+            batch.end_tape(cassette, exception_was_raised or save_error is not None)
+        if save_error is not None:
+            raise save_error
 
     @wrapt.decorator
     def __call__(self, function, instance, args, kwargs):
@@ -232,6 +263,15 @@ class Cassette:
         self.play_counts = collections.Counter()
         self.dirty = False
         self.rewound = False
+
+        # Whole-batch coordination. ``batch`` is the owning CassetteBatch when
+        # this tape was opened through ``use_cassette(..., batch=batch)``;
+        # ``batch_strict_replay`` makes every non-playable http.client request
+        # raise CannotOverwriteExistingCassetteException instead of falling
+        # through to the real network (including requests dropped by a
+        # before_record_request filter).
+        self.batch = None
+        self.batch_strict_replay = False
 
     @property
     def play_count(self):

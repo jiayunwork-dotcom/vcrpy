@@ -8,6 +8,13 @@ API
    :members:
    :special-members: __init__
 
+:mod:`~vcr.batch`
+-----------------
+
+.. automodule:: vcr.batch
+   :members:
+   :special-members: __init__
+
 :mod:`~vcr.cassette`
 --------------------
 

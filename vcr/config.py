@@ -7,6 +7,7 @@ from collections import abc as collections_abc
 from pathlib import Path
 
 from . import filters, matchers
+from .batch import CassetteBatch
 from .cassette import Cassette
 from .persisters.filesystem import FilesystemPersister
 from .record_mode import RecordMode
@@ -122,7 +123,28 @@ class VCR:
         args_getter = functools.partial(self.get_merged_config, **kwargs)
         return Cassette.use_arg_getter(args_getter)
 
+    def cassette_batch(self, root, *, mode, expected=None):
+        """Create a whole-batch cassette review coordinator.
+
+        ``mode`` is ``"record"`` (``expected`` must be ``None``) or
+        ``"replay"`` (``expected`` must be a 64-character lowercase
+        hexadecimal revision published by a record batch).
+
+        The returned :class:`~vcr.batch.CassetteBatch` is a context
+        manager; pass it as ``batch=`` to
+        :meth:`use_cassette` for every tape in the batch.
+        """
+        return CassetteBatch(self, root, mode=mode, expected=expected)
+
     def get_merged_config(self, **kwargs):
+        batch = kwargs.get("batch")
+        if batch is not None:
+            if not isinstance(batch, CassetteBatch):
+                raise ValueError("batch must be a CassetteBatch instance created by VCR.cassette_batch")
+            # Validate batch/name/mode parameter compatibility before the
+            # serializer name is resolved.
+            batch.validate_use_kwargs(kwargs)
+
         serializer_name = kwargs.get("serializer", self.serializer)
         matcher_names = kwargs.get("match_on", self.match_on)
         path_transformer = kwargs.get("path_transformer", self.path_transformer)
@@ -163,6 +185,10 @@ class VCR:
         path = kwargs.get("path")
         if path:
             merged_config["path"] = path
+        if batch is not None:
+            # The batch owns the name grammar, format suffix, record mode and
+            # persistence routing for every tape opened through it.
+            batch.apply_merged_config(kwargs, merged_config)
         return merged_config
 
     def _build_before_record_response(self, options):

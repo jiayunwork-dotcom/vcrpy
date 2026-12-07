@@ -260,7 +260,15 @@ class VCRConnection:
             response = self.cassette.play_response(self._vcr_request)
             return VCRHTTPResponse(response)
         else:
-            if self.cassette.write_protected and self.cassette.filter_request(self._vcr_request):
+            filtered_request = self.cassette.filter_request(self._vcr_request)
+            # Batch replay is pinned to a reviewed revision: when the cassette
+            # is part of a batch replay, ANY request without a playable response
+            # is fatal -- including one that a before_record_request filter drops
+            # (filter returns None). We must never fall through to a real
+            # connection for such a request. Without a batch the historical
+            # behavior is unchanged.
+            batch_strict_replay = getattr(self.cassette, "batch_strict_replay", False)
+            if self.cassette.write_protected and (filtered_request or batch_strict_replay):
                 raise CannotOverwriteExistingCassetteException(
                     cassette=self.cassette,
                     failed_request=self._vcr_request,

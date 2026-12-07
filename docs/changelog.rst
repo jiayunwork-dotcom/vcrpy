@@ -8,6 +8,15 @@ For a full list of triaged issues, bugs and PRs and what release they are target
 All help in providing PRs to close out bug issues is appreciated. Even if that is providing a repo that fully replicates issues. We have very generous contributors that have added these to bug issues which meant another contributor picked up the bug and closed it out.
 
 -  Unreleased
+    - Add ``VCR.cassette_batch(root, *, mode, expected=None)`` for whole-batch
+      cassette review with atomic, content-bound SHA-256 revisions and
+      revision-pinned replay (``use_cassette(..., batch=batch)``). Record
+      batches use record mode ``all`` with unique names and publish only after
+      every tape exits cleanly with at least one recording; replay batches use
+      record mode ``none``, verify every byte against the revision manifest,
+      and fail closed with ``CannotOverwriteExistingCassetteException`` for
+      unplayable or filter-dropped ``http.client`` requests. Concurrent record
+      batches commit with compare-and-swap locking so at most one succeeds.
     - Add ``authorization_scopes`` to ``VCR.use_cassette`` and ``Cassette`` to isolate
       replay by public identity when different Authorization values share the same URL.
       The Authorization header is removed from recorded requests and from request
